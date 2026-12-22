@@ -289,7 +289,7 @@ os.symlink = limited_symlink
         self.assertFalse(self.calls(action="rm"))
         self.assertFalse(any(self.backup.iterdir()))
 
-    def remote_without_uvx(self, peer="peer1", downloader="curl", existing=None):
+    def remote_without_uvx(self, peer="peer1", existing=None):
         # Isolate PATH completely so tests never discover or install real uv.
         remote_bin = self.root / peer / "bin"
         remote_bin.mkdir()
@@ -299,7 +299,7 @@ os.symlink = limited_symlink
                      "find", "id", "realpath"):
             (remote_bin / tool).symlink_to(shutil.which(tool))
         (remote_bin / "python3").symlink_to(self.bin / "python3")
-        if downloader:
+        for downloader in ("curl", "wget"):
             executable = remote_bin / downloader
             executable.write_text(f"#!{sys.executable}\n" + MOCK)
             executable.chmod(0o755)
@@ -323,52 +323,25 @@ os.symlink = limited_symlink
         self.assertFalse(self.calls("curl"))
         self.assertFalse(self.calls("wget"))
 
-    def test_missing_remote_uvx_installs_once_and_preserves_json_stdout(self):
+    def test_missing_remote_uvx_is_not_installed(self):
         remote_home = self.remote_without_uvx()
         self.model(self.peer1)
-        result = self.run_script("--list", "-c", "peer1", "--format", "json")
-        self.assertEqual(json.loads(result.stdout)[0]["nodes"], ["peer1"])
-        self.assertIn("Mock uv installer output", result.stderr)
-        self.assertTrue((remote_home / ".local/bin/uvx").is_file())
-        self.run_script("--list", "-c", "peer1", "--format", "csv")
-        self.run_script("--delete", "org/model", "-c", "peer1", "--force")
-        self.assertFalse((self.peer1 / "models--org--model").exists())
-        self.assertEqual(len(self.calls("curl")), 1)
-
-    def test_missing_remote_uvx_uses_wget_for_cleanup(self):
-        self.remote_without_uvx(downloader="wget")
-        self.model(self.peer1, referenced=False)
-        self.run_script("--cleanup", "-c", "peer1", "--force")
-        self.assertFalse((self.peer1 / "models--org--model").exists())
-        self.assertEqual(len(self.calls("wget")), 1)
-        self.assertFalse(self.calls("curl"))
-
-    def test_uvx_download_failure_never_executes_partial_installer_or_deletes(self):
-        remote_home = self.remote_without_uvx()
-        self.model()
-        self.model(self.peer1)
-        self.env["TEST_INSTALL_DOWNLOAD_FAIL"] = "1"
-        result = self.run_script("--delete", "org/model", "-c", "peer1", "--force", success=False)
-        self.assertIn("Could not install uvx", result.stderr)
-        self.assertNotIn("Mock uv installer output", result.stderr)
+        result = self.run_script("--list", "-c", "peer1", "--format", "json", success=False)
+        self.assertIn("automatic uv installation is disabled", result.stderr)
+        self.assertIn("Could not inventory tester@peer1", result.stderr)
         self.assertFalse((remote_home / ".local/bin/uvx").exists())
-        self.assertFalse(self.calls(action="rm"))
+        self.assertFalse(self.calls("curl"))
+        self.assertFalse(self.calls("wget"))
 
-    def test_uvx_installer_failure_aborts_before_deletion(self):
+    def test_missing_remote_uvx_aborts_before_deletion(self):
         self.remote_without_uvx()
         self.model()
         self.model(self.peer1)
-        self.env["TEST_INSTALL_FAIL"] = "1"
         result = self.run_script("--delete", "org/model", "-c", "peer1", "--force", success=False)
-        self.assertIn("Could not install uvx", result.stderr)
+        self.assertIn("uvx is missing", result.stderr)
         self.assertFalse(self.calls(action="rm"))
-
-    def test_uvx_without_downloader_reports_actionable_error(self):
-        self.remote_without_uvx(downloader=None)
-        self.model(self.peer1)
-        result = self.run_script("--list", "-c", "peer1", success=False)
-        self.assertIn("Installing uv requires curl or wget", result.stderr)
-        self.assertIn("Could not inventory tester@peer1", result.stderr)
+        self.assertFalse(self.calls("curl"))
+        self.assertFalse(self.calls("wget"))
 
     def test_cluster_inventory_remote_only_revisions_sort_and_formats(self):
         self.model(data=b"x" * 10)

@@ -59,7 +59,7 @@ set_action() {
 }
 
 ensure_uvx() {
-    local bin_dir installer status=0
+    local bin_dir
     command -v uvx >/dev/null 2>&1 && return 0
 
     # Noninteractive SSH often omits the user-local install from PATH.
@@ -70,29 +70,8 @@ ensure_uvx() {
         fi
     done
 
-    bin_dir="$HOME/.local/bin"
-    echo "uvx is missing on $(hostname); installing uv for the current user in $bin_dir..." >&2
-    installer=$(mktemp) || return 1
-    # Download fully before executing; do not consume the helper on SSH stdin.
-    if command -v curl >/dev/null 2>&1; then
-        curl --fail --silent --show-error --location --connect-timeout 15 --max-time 120 \
-            https://astral.sh/uv/install.sh --output "$installer" || status=$?
-    elif command -v wget >/dev/null 2>&1; then
-        wget --quiet --timeout=30 --tries=2 --output-document="$installer" \
-            https://astral.sh/uv/install.sh || status=$?
-    else
-        echo "Error: Installing uv requires curl or wget on this node." >&2
-        status=1
-    fi
-    if [[ "$status" -eq 0 ]]; then
-        UV_INSTALL_DIR="$bin_dir" UV_NO_MODIFY_PATH=1 sh "$installer" </dev/null >&2 || status=$?
-    fi
-    rm -f -- "$installer"
-    if [[ "$status" -ne 0 || ! -x "$bin_dir/uvx" || -d "$bin_dir/uvx" ]]; then
-        echo "Error: Could not install uvx on $(hostname). Install uv for the SSH user (https://docs.astral.sh/uv/getting-started/installation/) and retry." >&2
-        return 1
-    fi
-    export PATH="$bin_dir:$PATH"
+    echo "Error: uvx is missing on $(hostname). Install uv for this user (https://docs.astral.sh/uv/getting-started/installation/) and retry; automatic uv installation is disabled in this fork." >&2
+    return 1
 }
 
 resolve_cache_path() {

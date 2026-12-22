@@ -464,8 +464,7 @@ and `--restore` to restore and optionally distribute them with `-c` and
 `--copy-parallel`. Backup and deletion accept `--revision` to select a cached
 commit by hash, unique prefix, branch, or tag. `--backup --delete` removes cached
 copies only after a successful backup and coverage checks. Deletion and cleanup
-ask for confirmation unless `--force` is supplied, and missing `uvx`
-installations are now handled automatically on the head and peer nodes.
+ask for confirmation unless `--force` is supplied.
 Backups automatically use regular snapshot files on external drives without
 symlink support, with the same listing, restore, and revision selection commands.
 
@@ -2709,10 +2708,9 @@ via `uvx` and `rsync` for model transfers.
 
 - The script checks for `uvx` on the head and affected peers, including
   `~/.local/bin` and `~/.cargo/bin` when they are absent from SSH's `PATH`.
-  If missing, it installs uv (which includes `uvx`) into the current user's
-  `~/.local/bin` using the [official installer](https://docs.astral.sh/uv/getting-started/installation/).
-  This needs internet access and `curl` or `wget` on that node. Installation
-  does not use sudo or modify shell profiles; setup messages go to stderr.
+  Automatic installation of uv is disabled in this fork: if `uvx` is missing,
+  the script exits with an error asking you to install uv
+  (https://docs.astral.sh/uv/getting-started/installation/) for the SSH user.
 - Python 3.10+ is used for cache paths, inventory, and backup management.
 - `rsync` 3.2.3+ is required for distribution; local backups and restores also use `rsync`.
 - Passwordless SSH access to other nodes (with `-c`). Listing, deletion, and
