@@ -42,11 +42,18 @@ If you want to build only the runner from precompiled vLLM and FlashInfer wheels
 
 Similarly, `--rebuild-flashinfer`, `--flashinfer-ref`, and `--apply-flashinfer-pr` control the FlashInfer build and force the local build path.
 
+Source builds include FlashInfer's [cuDNN Frontend 1.33 output fix](https://github.com/flashinfer-ai/flashinfer/pull/9765)
+and lift vLLM's [temporary frontend cap](https://github.com/vllm-project/vllm/pull/68566)
+before building the vLLM wheel.
+
 Local builds include a CUDA-on-WSL memory-reporting fix in both compiled vLLM
 wheels and runners built with `--use-wheels`. On integrated NVIDIA GPUs under
 WSL, vLLM keeps CUDA's reported free memory instead of replacing it with guest
 RAM availability. Native Linux UMA accounting and proactive allocator-cache
 release keep their upstream behavior.
+The patch supports both older memory snapshots and the shared memory-reporting
+helper introduced by [vLLM PR #65413](https://github.com/vllm-project/vllm/pull/65413),
+so profiling and extensible KV-cache sizing use the same WSL policy.
 
 Regular and B12X source builds also trim unused glibc CPU heap pages before
 the final KV cache sizing measurement, after profiling cleanup. On Spark's
@@ -66,6 +73,11 @@ except `/health`, `/ping`, `/load`, and `/version`; CORS preflight requests also
 remain exempt. This includes protecting `/metrics`, `/tokenize`, and the API
 docs. The patch is included in exported vLLM wheels and leaves the Rust
 frontend unchanged.
+
+B12X source builds fix the shared NVFP4/MXFP4 scale-swizzle accessor for
+FlashInfer's split `intrinsics.reference` module, while retaining support for
+older FlashInfer refs. The fix is applied before compilation and included in
+exported vLLM wheels.
 
 
 ## QUICK START (USING RECIPES)
@@ -179,6 +191,7 @@ Launch the server:
 
 ```bash
 ./launch-cluster.sh --solo -t vllm-node-b12x \
+  -e PYTORCH_ALLOC_CONF=per_process_memory_fraction:0.8 \
   -e VLLM_PLE_TABLE_MEMORY=disk \
   -e B12X_DISK_BACKEND=io_uring \
   -e CUTE_DSL_ARCH=sm_121a \
@@ -328,6 +341,43 @@ container's low-memory monitor. See [Launching the Cluster](#2-launching-the-clu
 for additional launcher options.
 
 ## CHANGELOG
+
+### 2026-12-21
+
+Regular and B12X runner builds now refresh system packages on each build,
+including when reusing cached wheels. They retain the locally compiled NCCL
+packages and the CUDA image's cuBLAS holds. Runtime packaging tools come
+from PyPI, with setuptools 84.1.0 or newer. Ray supports Python workers in
+this image and omits the Java worker archive.
+
+While OpenCV bundles FFmpeg 9.0.2, the runner builds private shared libraries
+from the [FFmpeg 9.1 source release](https://ffmpeg.org/download.html).
+Both OpenCV and PyNvVideoCodec run without `libavfilter`. Version-based
+scanners may still report vulnerabilities in those absent filters.
+
+The image retains `uv` and `uvx`. [uv 0.14.0](https://github.com/astral-sh/uv/blob/0.14.0/Cargo.lock)
+still includes the Rust `rsa` 0.9.10 dependency flagged by
+[GHSA-c38w-74pg-36hr](https://github.com/advisories/GHSA-c38w-74pg-36hr).
+
+### 2026-12-18
+
+Regular and B12X builds now use CUTLASS DSL 4.8.0, matching vLLM and
+FlashInfer. Qwen4 uses the upstream shared-memory allocator during JIT warmup.
+
+### 2026-12-04
+
+Added a [Qwen4-35B-A3B NVFP4 recipe](recipes/qwen4-35b-nvfp4.yaml) for single DGX
+Spark. 
+
+### 2026-11-06
+
+Regular source builds now use PyTorch 2.14.0 and torchvision 0.29.0, matching
+upstream vLLM's CUDA requirements. DeepGEMM's
+[native stable API wrappers](https://github.com/vllm-project/DeepGEMM/pull/45)
+require PyTorch 2.14 headers even though the runtime ABI targets 2.11; compiling
+them against 2.13 caused the regular build failure. Dependency preparation now
+checks the selected DeepGEMM source's declared header requirement before C++
+compilation. The B12X preset retains PyTorch 2.13.0 and torchvision 0.28.0.
 
 ### 2026-10-16
 
@@ -657,6 +707,13 @@ The default policy is conservative and absolute-memory based: `-M 524288,102400 
 #### Build and runtime compatibility updates
 
 `--gpu-arch` now also drives the NCCL `NVCC_GENCODE` build argument, so non-default local builds compile NCCL for the same target architecture as Torch and FlashInfer.
+
+For a multi-target vLLM source build, the builder resolves each kernel's supported
+architectures separately for each requested GPU and combines the resulting compiler
+targets. With `--gpu-arch '10.3a 12.0a 12.1a'`, this preserves the native Spark
+and RTX Pro variants of SM12x CUTLASS kernels alongside Station's SM10x kernels.
+FlashInfer also builds providers for the requested targets. At inference time it
+detects the GPUs visible to the process and selects the matching providers.
 
 The source-build KV-cache cleanup is now embedded directly in the Dockerfile, while `mods/kv-cache-prealloc-cleanup` keeps only the runtime policy tweaks.
 
@@ -1731,8 +1788,10 @@ Source builds select DeepGEMM after applying vLLM patches. vLLM refs that requir
 the stable-ABI `deep_gemm/_C.py` interface use the repository and commit declared
 in that ref's CMake configuration. Older refs, including the current B12X fork,
 retain the pinned DeepGEMM SM121 workaround. The build checks required source
-files before compiling and records the selected commit in `.deepgemm-commit`
-alongside the exported wheels.
+files and declared PyTorch header requirements before compiling, and records
+the selected commit in `.deepgemm-commit` alongside the exported wheels.
+Regular builds use PyTorch 2.14.0 and torchvision 0.29.0: current DeepGEMM
+requires 2.14 headers even though its stable runtime ABI targets 2.11.
 
 **Basic usage (prepare local image):**
 
@@ -1765,13 +1824,25 @@ nodes in the cluster and excludes the current node.
 `COPY_HOSTS` from `.env` or autodiscovery; `--copy-parallel` transfers to all
 resolved hosts concurrently.
 
-Hosts with matching image IDs are skipped. If IDs differ, the scripts compare
-the image's platform, ordered filesystem layer hashes, and runtime configuration.
+Distribution compares the image's platform, ordered filesystem layer hashes,
+and runtime configuration, including when image IDs match. An incomplete
+containerd image can have the expected index ID but lack its runnable metadata.
 This recognizes equivalent images across classic Docker and containerd image
 stores, including locally built or saved/loaded images without registry digests.
-The same check runs before cluster launch. It requires Python 3 on the head
-only; workers need Docker. If content cannot be verified, distribution copies
-the image and cluster launch rejects differing IDs.
+Cluster launch also accepts matching IDs or equivalent image content. These
+checks require Python 3 on the head only; workers need Docker. Distribution
+rejects unreadable local metadata and recopies peers whose content cannot be
+verified.
+
+Before loading any peer, distribution validates that the saved archive contains
+every config and layer referenced by its image manifest. Each load is followed
+by another content comparison. Some Docker versions with the containerd image
+store can return success from `docker save` and `docker load` while transferring
+only metadata; see [Moby issue #49473](https://github.com/moby/moby/issues/49473).
+If validation fails, repair the source image's missing layer blobs before
+retrying. An ordinary re-pull on affected Docker versions can reuse existing
+unpacked layers without fetching the missing blobs. The script does not delete
+images or automatically pull replacements, including with `--no-build`.
 
 **Manual host fallback:**
 
@@ -1807,6 +1878,27 @@ Using a different username:
 ```bash
 ./build-and-copy.sh --rebuild-vllm
 ```
+
+**Dynamic expert offload**
+
+The regular upstream source build above includes the
+[dynamic expert offload patch](docker/patches/qwen3.8/README.md#dynamic-expert-offload)
+in the vLLM wheel. Existing images and wheels need a rebuild to pick it up.
+The B12X fork skips this series. Offload stays disabled by default.
+
+For a compatible single-GPU MoE model, add these options to `vllm serve`.
+The example assigns 8 GiB to host-backed expert weights and uses recent
+expert activity to decide which weights stay on the GPU.
+
+```bash
+--cpu-offload-gb 8 --cpu-offload-per-expert \
+--enable-expert-parallel --enable-eplb \
+--eplb-config '{"policy":"incremental","tier_policy":"lfru","communicator":"torch_gloo","window_size":16,"step_interval":4,"max_moves_per_rank":2}'
+```
+
+CUDA requires host NUMA virtual memory support and compatible NVFP4 or MXFP4
+expert layouts. On Spark, CPU and GPU allocations share physical memory.
+Adjust the budget for the model and leave room for KV cache and staging buffers.
 
 **Force rebuild FlashInfer from source (skips prebuilt wheel download):**
 
@@ -1869,11 +1961,13 @@ from `local-inference-lab/vllm@dev/karmic-kraken` and
 ./build-and-copy.sh --exp-b12x --rebuild-vllm
 ```
 
-This builds the fork's FlashInfer wheels when its cache is missing or incomplete.
-Add `--rebuild-flashinfer` to refresh an existing cached set. B12X builds omit
-the `flashinfer-cubin` wheel and retain the Python, JIT-cache, and required
-JIT provider wheels. They never download regular FlashInfer wheels;
-`--force-flashinfer-download` is unsupported for this lane.
+This builds the fork's FlashInfer Python wheel when its cache is missing or
+incomplete. Add `--rebuild-flashinfer` to refresh an existing cached wheel.
+B12X builds skip cubin downloads and produce only `flashinfer-python`, without
+`flashinfer-cubin`, JIT-cache, or JIT provider wheels. Kernels compile on demand
+at runtime. Older B12X caches containing cubin or JIT-cache/provider wheels are
+rebuilt automatically during source builds. B12X builds never download regular
+FlashInfer wheels; `--force-flashinfer-download` is unsupported for this lane.
 
 It can be combined with `--apply-vllm-pr <pr-num>` to build custom vLLM patches.
 The preset preserves selected Blackwell subarchitectures in vLLM's CUDA 13
@@ -1906,7 +2000,7 @@ Wheel profiles are selected automatically:
 ├── flashinfer/
 │   ├── regular/       # upstream FlashInfer
 │   ├── custom/        # upstream with a custom ref/PR or GPU target
-│   ├── b12x/          # local-inference-lab FlashInfer, without cubins
+│   ├── b12x/          # local-inference-lab FlashInfer, Python wheel only
 │   └── b12x-custom/   # fork with a custom ref/PR or GPU target
 └── vllm/
     ├── regular/
@@ -1924,15 +2018,23 @@ vLLM source includes it. The script travels with locally exported wheels;
 older source refs and downloaded wheel sets without it skip this copy.
 
 The `--exp-b12x` profile and any branch, tag, or commit selected from
-`local-inference-lab/vllm` use the FlashInfer fork. Regular builds keep the
-original `flashinfer-ai/flashinfer` source and published wheel release.
+`local-inference-lab/vllm` use the FlashInfer fork temporarily pinned to
+[`9873d7a33f91aeb14c83286552e1f3d84efa2c2e`](https://github.com/local-inference-lab/flashinfer/commit/9873d7a33f91aeb14c83286552e1f3d84efa2c2e),
+the revision used by the passing October 15, 2026 CI image. This predates the
+expanded MLA tuning search that grew preparation-cache exchanges beyond the
+TCPStore message limit. Its schema-22 cache is separate from the affected
+schema-23 cache; existing caches do not need to be deleted for this rollback.
+Source builds replace cached wheels whose commit does not match the pin.
+Regular builds keep the original `flashinfer-ai/flashinfer` source and published
+wheel release.
 `--flashinfer-ref` and `--apply-flashinfer-pr` apply to the selected FlashInfer
 repository. Source checkout caches are isolated by repository as well.
 
 Neither lane installs the standalone `b12x` package from PyPI or Git. B12X is
 part of FlashInfer, including the compatibility imports and cache-integrity
 fix in the fork. Build metadata records the FlashInfer repository, ref, and
-commit. Both current build profiles use PyTorch 2.13.0.
+commit. The B12X preset uses PyTorch 2.13.0 and torchvision 0.28.0; regular
+builds use PyTorch 2.14.0 and torchvision 0.29.0. Both use torchaudio 2.11.0.
 
 **Copy existing image without rebuilding:**
 
@@ -1946,7 +2048,7 @@ commit. Both current build profiles use PyTorch 2.13.0.
 | :--- | :--- |
 | `-t, --tag <tag>` | Local image tag (default: `vllm-node`; auto-set to `vllm-node-tf5` with `--tf5`, `vllm-node-mxfp4` with `--exp-mxfp4`, or `vllm-node-b12x` with `--exp-b12x`) |
 | `--use-wheels` | Build only the runner image from downloaded or local precompiled wheels; never implicitly compile missing wheels. Incompatible with `--exp-b12x`. |
-| `--gpu-arch <arch>` | Target GPU architecture for wheel/source builds. Non-default targets rebuild FlashInfer unless the local cache is marked for that architecture. The default `12.1a` still uses the prebuilt image unless another build-forcing flag is set. |
+| `--gpu-arch '<arch> ...'` | Target GPU architectures for wheel/source builds. Pass a quoted space-separated list such as `'10.3a 12.0a 12.1a'` for one ARM64 image supporting DGX Station, RTX Pro 6000 Blackwell and DGX Spark. Non-default targets rebuild FlashInfer unless the local cache matches the list. The default `12.1a` uses the prebuilt image unless another build-forcing flag is set. |
 | `--rebuild-flashinfer` | Skip prebuilt wheel download; force a fresh local FlashInfer build |
 | `--rebuild-vllm` | Force rebuild vLLM from source |
 | `--force-flashinfer-download` | Force download upstream FlashInfer wheels, skipping cached wheel checks; unsupported for B12X |
@@ -1955,8 +2057,8 @@ commit. Both current build profiles use PyTorch 2.13.0.
 | `--vllm-repo <url>` | vLLM Git repository. Defaults to `https://github.com/vllm-project/vllm.git`; custom repositories bypass the shared checkout cache and force a source build. |
 | `--vllm-source-dir <path>` | Build vLLM from a clean local Git checkout staged into Docker without remote credentials. Incompatible with `--vllm-repo`, wheel/download-only paths, `--no-build`, and experimental build profiles. |
 | `--vllm-ref <ref>` | vLLM commit SHA, branch or tag. Defaults to `main` for remote repositories and the current `HEAD` with `--vllm-source-dir`. |
-| `--torch-version <version>` | PyTorch version installed in source-build and runner stages (default: `2.13.0`) |
-| `--torchvision-version <version>` | Optional torchvision version (default: `0.28.0`) |
+| `--torch-version <version>` | PyTorch version installed in source-build and runner stages (default: `2.14.0`) |
+| `--torchvision-version <version>` | Optional torchvision version (default: `0.29.0`) |
 | `--torchaudio-version <version>` | Optional torchaudio version (default: `2.11.0`; use `none` to omit it) |
 | `--flashinfer-ref <ref>` | FlashInfer commit SHA, branch or tag (default: `main`) |
 | `--apply-vllm-pr <pr-or-url>` | Apply a vLLM PR patch during the image build. Numbers select `vllm-project/vllm`; full `https://github.com/OWNER/REPO/pull/NUMBER` URLs select another public GitHub repository. Repeatable. This is distinct from the launch-time option accepted by `launch-cluster.sh` and `run-recipe.sh`. |
@@ -2176,6 +2278,19 @@ discovered correctly:
 | `start \| stop \| status \| exec` | Action to perform. Use `start` for idle containers or `exec` to run a command. Not compatible with `--launch-script`. |
 | `command` | Command to execute inside the container (only for `exec` action). |
 
+When a foreground `exec` command fails, the launcher prints the last 200
+container-log lines from the head and each worker before cleanup. This includes
+worker tracebacks and earlyoom output in the terminal or CI job log.
+Log collection is limited to 15 seconds per node and preserves the command's
+original exit status.
+
+Foreground no-Ray cluster launches also monitor each worker command through
+its SSH connection. If a worker exits while the head is still running, the
+launcher reports its rank, node and exit status, collects logs, and fails
+without waiting for the server startup timeout. SSH keepalives detect lost
+worker connections. Daemon (`-d`) launches remain detached and do not have this
+host-side supervision.
+
 ### Early OOM Monitor
 
 The `--earlyoom` flag starts the idle container with `earlyoom` as PID 1 instead of `sleep infinity`, so it monitors memory while Ray and vLLM are launched with `docker exec`. This is optional; without `--earlyoom`, containers still use the plain idle command.
@@ -2365,8 +2480,9 @@ The repository includes several pre-configured mods in the `mods/` directory:
 - **fix-Salyut1-GLM-4.7-NVFP4/**: Fixes the GLM4MoE parser for Salyut1/GLM-4.7-NVFP4 fused QKV quantization.
 - **fix-glm-4.7-flash-AWQ/**: Applies GLM-4.7-Flash-AWQ compatibility and performance fixes.
 - **fix-qwen3.5-chat-template/** and **fix-qwen3.6-chat-template/**: Install fixed chat templates used by the Qwen3.5 and Qwen3.6 recipes.
-- **fix-qwen3.5-autoround/**, **fix-qwen3-next-autoround/**, and **fix-qwen35-tp4-marlin/**: Model-specific Qwen AutoRound and Marlin compatibility fixes.
+- **fix-qwen3.5-autoround/** and **fix-qwen35-tp4-marlin/**: Model-specific Qwen AutoRound and Marlin compatibility fixes. The Intel Qwen3-Coder-Next AutoRound recipe uses vLLM's built-in INC router support.
 - **fix-qwen3-coder-next/**: Qwen3-Coder-Next runtime and performance fixes.
+- **[qwen4/](mods/qwen4/README.md)**: Adds Qwen4 checkpoint registration, native chat rendering, reasoning, and tool calling.
 - **radixark-dspark/**: Routes Qwen DSpark checkpoints such as `RadixArk/Qwen3.8-27B-DSpark` to vLLM's Qwen3 DSpark loader instead of the DeepSeek-V4 loader.
 - **dspark-instanttensor/**: Filters embedded `mtp.*` DSpark draft weights before InstantTensor or safetensors I/O, preventing a second full-checkpoint load.
 - **gpu-mem-util-gb/**: Adds experimental `--gpu-memory-utilization-gb` support.
@@ -2562,16 +2678,18 @@ To use it, include `--load-format fastsafetensors` when running vLLM:
 InstantTensor is available with `--load-format instanttensor`. Several large-model recipes use it to reduce load-time memory pressure.
 
 Regular and B12X runner builds, including regular `--use-wheels` builds, patch
-InstantTensor to use vLLM's available-memory accounting for its loading-buffer
-budget. This includes reclaimable OS memory on native DGX Spark and preserves
-the existing CUDA-based accounting under WSL. InstantTensor's budget fraction
+InstantTensor to preserve CUDA's available-memory budget under WSL instead of
+using guest RAM availability. InstantTensor's budget fraction
 (`INSTANTTENSOR_MAX_FREE_MEM_USAGE`, default `0.5`), minimum across distributed
 ranks, and buffer-size checks still apply.
 
-InstantTensor 0.2.1 includes native Linux UMA accounting, but does not exclude
-WSL from that path. The patch remains necessary for the WSL policy and supports
-both 0.2.0 and 0.2.1, preserving 0.2.1's budget validation and error handling
-across distributed ranks.
+InstantTensor 0.2.3 moved memory negotiation to `_internal/resources.py` and
+already accounts for native UMA, cgroup limits, ranks sharing a host, and the
+combined host/device buffer budget. The helper preserves that accounting and
+only excludes CUDA-on-WSL from the integrated-memory path, which upstream still
+selects using `is_integrated` alone. Older 0.2.0/0.2.1 layouts continue to use
+vLLM's memory snapshot, with their existing validation and collective error
+handling preserved.
 
 These runners also default to `INSTANTTENSOR_IO_DEPTH=16` to reduce GPU and
 pinned host staging-buffer usage. Override it through a recipe's `env` settings

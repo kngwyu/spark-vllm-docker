@@ -13,11 +13,11 @@ on:
       - 'setup-cluster.py'
       - 'setup_cluster_node.py'
       - 'build-and-copy.sh'
-      - 'docker/image_identity.py'
+      - 'Dockerfile'
+      - 'docker/**'
       - 'hf-download.sh'
       - 'hf-cache.py'
       - 'recipes/**'
-      - 'mods/fix-qwen3-next-autoround/**'
       - 'mods/memory-profile/**'
       - 'tests/**'
       - '.github/workflows/test-recipes.yml'
@@ -32,11 +32,11 @@ on:
       - 'setup-cluster.py'
       - 'setup_cluster_node.py'
       - 'build-and-copy.sh'
-      - 'docker/image_identity.py'
+      - 'Dockerfile'
+      - 'docker/**'
       - 'hf-download.sh'
       - 'hf-cache.py'
       - 'recipes/**'
-      - 'mods/fix-qwen3-next-autoround/**'
       - 'mods/memory-profile/**'
       - 'tests/**'
       - '.github/workflows/test-recipes.yml'
@@ -70,8 +70,8 @@ jobs:
         chmod +x tests/test_launch_cluster_vllm_pr.sh
         chmod +x tests/test_launch_cluster_earlyoom.sh
     
-    - name: Test Qwen3-Next AutoRound compatibility mod
-      run: python3 tests/test_qwen3_next_autoround_mod.py
+    - name: Test per-device CUDA kernel target selection
+      run: python3 tests/test_blackwell_target_union.py
 
     - name: Test Hugging Face cache ownership repair
       run: python3 tests/test_hf_download_permissions.py
@@ -107,6 +107,12 @@ jobs:
       run: |
         python3 tests/test_image_identity.py
         bash tests/test_build_and_copy.sh
+
+    - name: Test source patch series and B12X source fixes
+      run: |
+        python3 tests/test_regular_patch_series.py
+        python3 tests/test_vllm_b12x_scale_swizzle.py
+        python3 tests/test_flashinfer_b12x_loader_include_order_patch.py
     
     - name: Verify all recipes with dry-run
       run: |

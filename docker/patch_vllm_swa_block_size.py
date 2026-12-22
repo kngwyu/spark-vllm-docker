@@ -84,6 +84,20 @@ DIVISOR_CALL = """            sw_block_size = _largest_kernel_block_within(
             )
             return SlidingWindowSpec(
 """
+# The cache-manager API uses a plain AttentionSpec plus a layer configuration;
+# backend constraints may now be resolved for the specific attention layer.
+LAYER_CONFIG_DIVISOR_CALL = DIVISOR_CALL.replace(
+    "                divisor_of=None if shared_page else block_size,\n",
+    "                divisor_of=None if shared_page else block_size,\n"
+    "                layer_name=self.layer_name,\n",
+).replace("            return SlidingWindowSpec(\n", "            spec = AttentionSpec(\n")
+
+
+# Hybrid draft pages retain the primary divisor before adjusting the page budget.
+HYBRID_DIVISOR_ASSIGNMENT = "            divisor_of = None if shared_page else block_size\n"
+HYBRID_DIVISOR_CALL = LAYER_CONFIG_DIVISOR_CALL.partition(
+    "            spec = AttentionSpec("
+)[0].replace("divisor_of=None if shared_page else block_size,", "divisor_of=divisor_of,")
 
 
 class PatchError(RuntimeError):
@@ -103,10 +117,18 @@ def patch_source(source: str) -> tuple[str, str]:
     if "def _largest_kernel_block_within(" not in source:
         return source, "Affected SWA block selector is absent; skipping"
     if "divisor_of" in source:
+        assignment = source.find(HYBRID_DIVISOR_ASSIGNMENT)
+        hybrid_call = (
+            source.count(HYBRID_DIVISOR_ASSIGNMENT) == 1
+            and 0 <= assignment < source.find(HYBRID_DIVISOR_CALL)
+            and source.count(HYBRID_DIVISOR_CALL) == 1
+        )
         if (
             source.count("    divisor_of: int | None = None,") != 1
             or source.count(DIVISOR_SELECTION) != 1
-            or source.count(DIVISOR_CALL) != 1
+            or sum(source.count(call) for call in (
+                DIVISOR_CALL, LAYER_CONFIG_DIVISOR_CALL
+            )) + hybrid_call != 1
             or anchor_count
         ):
             raise PatchError("SWA divisor-aware selection is incomplete or changed")

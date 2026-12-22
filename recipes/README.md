@@ -1,5 +1,40 @@
 # Recipes
 
+## NVIDIA Local AI Inference Recipes
+
+`run-nvidia-recipe.sh` accepts a local NVIDIA recipe YAML file, an HTTPS raw
+YAML URL, or a GitHub `blob` URL. It converts the NVIDIA `runtime.image` and
+`serve.command` fields into this repository's recipe format, then passes the
+result to `run-recipe.sh`. For example:
+
+```bash
+./run-nvidia-recipe.sh https://github.com/NVIDIA/local-ai-inference-recipes/blob/main/models/qwen/qwen3.8-27b/dgx-spark-2gpu/linux/vllm/128gb/nvfp4/recipe.yaml --dry-run --config /dev/null -n 10.0.0.1,10.0.0.2
+./run-nvidia-recipe.sh ./nvidia-recipe.yaml --solo -t my-vllm-image
+./run-nvidia-recipe.sh ./nvidia-recipe.yaml --export ./converted.yaml
+./run-nvidia-recipe.sh ./nvidia-recipe.yaml --export
+```
+
+The NVIDIA image is used by default. `-t IMAGE` overrides it.
+`--remap-container` maps `eugr/spark-vllm-b12x:*` to `vllm-node-b12x`,
+`eugr/spark-vllm:*` to `vllm-node`, and every other image to `vllm-node`.
+An explicit `-t` takes precedence over the mapping. `--export FILE` writes a
+standalone internal recipe and refuses to overwrite an existing file.
+`--export` without a filename prints the YAML to stdout. Neither form launches
+the recipe. Other launch options pass through to `run-recipe.sh`.
+
+The translator uses the main `serve.command`, transfers simple `export KEY=VALUE`
+lines to recipe environment variables, and removes vLLM rank, master, headless,
+and distributed-backend flags supplied by our launcher. It sets solo or cluster
+constraints from `topology.node_count`; one-node recipes launch in solo mode by
+default. For a cluster dry run, provide synthetic nodes and `--config /dev/null`
+so the command does not read your local cluster configuration.
+
+The converted recipe tracks the main checkpoint for the runner's model cache
+check. If the NVIDIA recipe uses a separate draft checkpoint, download that
+model separately before launching. For an unmodified NVIDIA image, the runner
+pulls it when missing and copies it to cluster workers. Remapped or overridden
+local images follow the normal build workflow.
+
 Recipes provide a **one-click solution** for deploying models with pre-configured settings. Each recipe is a YAML file that specifies:
 
 - HuggingFace model to download
@@ -158,6 +193,7 @@ command: |
 # Optional fields
 description: What this recipe does
 model: org/model-name              # HuggingFace model ID for --setup downloads
+pull_image: false                 # Pull an upstream image; copy to workers instead of building
 cluster_only: false                # Set to true if model requires cluster mode
 require_sudo: false                # Set to true to run Docker commands with sudo
 build_args:                        # Extra args for build-and-copy.sh
@@ -308,11 +344,37 @@ override recipe values; if a variable is repeated, the last CLI value wins.
 These values override saved `CONTAINER_*` settings as well. Put recipe overrides
 before the `--` separator for extra vLLM arguments.
 
-For example, override the Qwen3.8 Flash Next cluster recipe's shared PLE tables:
+The [Qwen3.8 Flash Next solo recipe](qwen3.8-flash-next-nvfp4-solo.yaml) and
+[GLM 5.3 Flash recipe](glm-5.3-flash.yaml)
+set `PYTORCH_ALLOC_CONF=per_process_memory_fraction:0.8` to cap total PyTorch
+CUDA reservation, including cached memory, during A16 weight preparation on
+Spark's shared RAM. This preserves A16 decode and compressed scales. The cap
+also applies during serving and is separate from vLLM's
+`--gpu-memory-utilization` budget; increasing `--gpu-mem` does not raise it.
+Override it explicitly with `-e PYTORCH_ALLOC_CONF=per_process_memory_fraction:VALUE`
+when tuning memory use. This setting is specific to these recipes.
+
+B12X source builds also limit each autotuning batch to one challenger plus
+the incumbent. This bounds simultaneous trial buffers for large vision shapes
+while retaining autotuning and image/video support. It can increase tuning time.
+
+The DeepSeek V4 Flash 0731 and Vision recipes use `gpu_memory_utilization: 0.8`
+to leave room for host and distributed-worker allocations in Spark's shared
+RAM. A higher budget can fail vLLM's free-memory check on a worker before
+weights load, leaving the head with a Gloo peer-disconnect error. Override with
+`--gpu-mem VALUE` only when every node has enough free memory at startup.
+
+The Qwen3.8 Flash Next cluster recipe includes
+`--additional-config '{"ple_table_memory":"device"}'` in its command, so a
+normal recipe launch allocates PLE tables on the GPU. This explicit setting
+takes precedence over `VLLM_PLE_TABLE_MEMORY` environment overrides.
+
+To override the cluster recipe with disk offload:
 
 ```bash
 ./run-recipe.sh qwen3.8-flash-next-nvfp4-cluster \
-  -e VLLM_PLE_TABLE_MEMORY=disk -e B12X_DISK_BACKEND=io_uring
+  -e B12X_DISK_BACKEND=io_uring \
+  -- --additional-config '{"ple_table_memory":"disk"}'
 ```
 
 ```bash

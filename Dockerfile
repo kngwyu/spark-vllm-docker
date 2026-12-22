@@ -4,10 +4,10 @@
 ARG BUILD_JOBS=16
 ARG CUDA_IMAGE=nvidia/cuda:13.0.2-devel-ubuntu24.04
 ARG NCCL_NVCC_GENCODE="-gencode=arch=compute_121,code=sm_121"
-ARG TORCH_VERSION=2.13.0
-ARG TORCHVISION_VERSION=0.28.0
+ARG TORCH_VERSION=2.14.0
+ARG TORCHVISION_VERSION=0.29.0
 ARG TORCHAUDIO_VERSION=2.11.0
-ARG CUTLASS_DSL_VERSION=4.7.0
+ARG CUTLASS_DSL_VERSION=4.8.0
 
 # Empty fallback for ordinary remote-source builds. A caller may override this
 # stage with --build-context vllm_source=/path/to/checkout.
@@ -123,6 +123,7 @@ WORKDIR $VLLM_BASE_DIR
 ARG FLASHINFER_REPO=https://github.com/flashinfer-ai/flashinfer.git
 ARG FLASHINFER_REF=main
 ARG FLASHINFER_BUILD_CUBIN=1
+ARG FLASHINFER_BUILD_JIT_CACHE=1
 ARG FLASHINFER_BUILD_PYTHON=/usr/bin/python3
 
 # FlashInfer's source checkout may carry a .python-version. Keep no-isolation
@@ -240,6 +241,11 @@ RUN set -eux; \
 COPY docker/patch_flashinfer_b12x_loader_include_order.py /tmp/patch_flashinfer_b12x_loader_include_order.py
 RUN "$FLASHINFER_BUILD_PYTHON" /tmp/patch_flashinfer_b12x_loader_include_order.py .
 
+# FlashInfer #9765 accepts the extra graph output added in cuDNN FE 1.33.
+# Backport for source refs predating the fix; fixed refs remain unchanged.
+COPY docker/patch_vllm_cudnn_frontend.py /tmp/patch_vllm_cudnn_frontend.py
+RUN "$FLASHINFER_BUILD_PYTHON" /tmp/patch_vllm_cudnn_frontend.py flashinfer .
+
 # FlashInfer #5240 reuses checksum-verified cubins from the cache mount below.
 COPY docker/build_flashinfer_jit_providers.sh /tmp/build_flashinfer_jit_providers.sh
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
@@ -253,12 +259,12 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     if [ "$FLASHINFER_BUILD_CUBIN" = "1" ]; then \
         (cd flashinfer-cubin && uv build --python "$FLASHINFER_BUILD_PYTHON" --no-build-isolation --wheel . --out-dir=/workspace/wheels -v); \
     fi && \
-    # flashinfer-jit-cache
-    bash /tmp/build_flashinfer_jit_providers.sh "$FLASHINFER_BUILD_PYTHON" /workspace/wheels && \
-    cd flashinfer-jit-cache && \
-    uv build --python "$FLASHINFER_BUILD_PYTHON" --no-build-isolation --wheel . --out-dir=/workspace/wheels -v && \
+    # B12X uses runtime JIT; skip AOT providers and their cubin downloads too.
+    if [ "$FLASHINFER_BUILD_JIT_CACHE" = "1" ]; then \
+        bash /tmp/build_flashinfer_jit_providers.sh "$FLASHINFER_BUILD_PYTHON" /workspace/wheels && \
+        (cd flashinfer-jit-cache && uv build --python "$FLASHINFER_BUILD_PYTHON" --no-build-isolation --wheel . --out-dir=/workspace/wheels -v); \
+    fi && \
     # dump git ref and target architecture in the wheels dir
-    cd .. && \
     git rev-parse HEAD > /workspace/wheels/.flashinfer-commit && \
     printf '%s\n' "$FLASHINFER_CUDA_ARCH_LIST" > /workspace/wheels/.flashinfer-arch
 
@@ -650,12 +656,28 @@ RUN python3 /tmp/vllm-patches/patch_vllm_startup_heap_trim.py .
 # Keep the trial lifetime in call closures so KV profiling can reclaim them.
 RUN python3 /tmp/vllm-patches/patch_vllm_b12x_moe_tuning_memory.py .
 
+# B12X no longer bounds autotuning batches by resident bytes. Large vision
+# candidates can each allocate GiB; retain one challenger plus the incumbent
+# so image/video preparation fits Spark without disabling autotuning.
+RUN python3 /tmp/vllm-patches/patch_vllm_b12x_tuning_batch.py .
+
+# FlashInfer split B12X intrinsics into a package without re-exporting its
+# scale-swizzle helper. Fix the shared NVFP4/MXFP4 accessor in exported wheels;
+# retain support for custom FlashInfer refs with the original module layout.
+RUN python3 /tmp/vllm-patches/patch_vllm_b12x_scale_swizzle.py .
+
 # WSL guest RAM does not describe CUDA's allocation budget on UMA devices.
 # Keep the fix in exported wheels as well as the runner below.
 RUN python3 /tmp/vllm-patches/patch_vllm_wsl_cuda_uma.py .
 
+# vLLM #68566 capped FE solely for FlashInfer's unpacking bug, fixed above.
+# Correct exported wheel metadata too, without pinning either source project.
+RUN python3 /tmp/vllm-patches/patch_vllm_cudnn_frontend.py vllm .
+
 # Prepare build requirements. Upstream moved the Torch helper under tools/;
 # keep supporting older refs and forks with the root-level helper.
+# Lift the stale setuptools cap only in runtime wheel metadata. Keep the
+# upstream build toolchain in requirements/build/cuda.txt unchanged.
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     python3 /tmp/vllm-patches/pin_cutlass_dsl.py \
         "$CUTLASS_DSL_VERSION" --expected-count 1 requirements/cuda.txt && \
@@ -668,6 +690,7 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
         exit 1; \
     fi && \
     sed -i "/flashinfer/d" requirements/cuda.txt && \
+    sed -Ei "s/^setuptools>=(77\.0\.3|78\.1\.1),<81\.0\.0; python_version > '3\.11'.*$/setuptools>=84.1.0; python_version > '3.11'/" requirements/common.txt && \
     sed -i '/^triton\b/d' requirements/test/cuda.txt && \
     sed -i '/^fastsafetensors\b/d' requirements/test/cuda.txt && \
     uv pip install -r requirements/build/cuda.txt "setuptools-rust>=1.9.0"
@@ -686,10 +709,11 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
 
 # Resolve after PRs and source patches: stable-ABI vLLM requires its declared
 # DeepGEMM fork/pin; older refs retain the SM121 regression workaround.
+# Check its build-time Torch header requirement before starting compilation.
 COPY docker/prepare_deepgemm.py /tmp/prepare_deepgemm.py
 RUN --mount=type=cache,id=repo-cache,target=/repo-cache,sharing=locked \
     python3 /tmp/prepare_deepgemm.py . /repo-cache "$DEEPGEMM_SRC_DIR" \
-        --repo "$DEEPGEMM_REPO" --ref "$DEEPGEMM_REF"
+        --repo "$DEEPGEMM_REPO" --ref "$DEEPGEMM_REF" --torch-version "$TORCH_VERSION"
 
 # Final Compilation
 RUN --mount=type=cache,id=ccache,target=/root/.ccache \
@@ -718,6 +742,24 @@ RUN \
 # =========================================================
 FROM scratch AS vllm-export
 COPY --from=vllm-builder /workspace/wheels /
+
+# OpenCV 5.1.0.95 still bundles FFmpeg 9.0.2. Build the same shared-library
+# ABI with private SONAMEs so it can coexist with PyNvVideoCodec's FFmpeg.
+FROM ${CUDA_IMAGE} AS opencv-ffmpeg
+ARG BUILD_JOBS
+WORKDIR /tmp/ffmpeg
+RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential curl ca-certificates pkg-config xz-utils libvpx-dev libdav1d-dev libssl-dev zlib1g-dev && \
+    curl -fsSL --retry 3 https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz -o ffmpeg.tar.xz && \
+    echo '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  ffmpeg.tar.xz' | sha256sum -c - && \
+    tar -xf ffmpeg.tar.xz --strip-components=1 && \
+    ./configure --prefix=/opt/opencv-ffmpeg --build-suffix=-opencv --enable-rpath \
+        --enable-shared --disable-static --enable-pic --disable-doc --disable-programs \
+        --disable-avfilter --disable-avdevice --disable-debug --disable-autodetect \
+        --enable-zlib --enable-openssl --enable-libvpx --enable-libdav1d && \
+    make -j "${BUILD_JOBS}" && make install-libs && \
+    cp COPYING.LGPLv2.1 /opt/opencv-ffmpeg/
 
 # =========================================================
 # STAGE 6: Runner (Installs wheels from selected named contexts)
@@ -755,15 +797,16 @@ ENV UV_LINK_MODE=copy
 # Install runtime dependencies
 # DeepJIT dynamically loads libdw.so.1 for source locations in C++ stack traces.
 RUN --mount=type=bind,from=base,source=/workspace/vllm/nccl/build/pkg/deb,target=/workspace/nccl-pkg \
-    apt update && \
-    apt install -y --no-install-recommends \
-    python3 python3-pip python3-dev vim curl git wget \
+    --mount=type=bind,from=base,source=/usr/local/bin/uv,target=/tmp/uv \
+    apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && \
+    apt-get install -y --no-install-recommends \
+    python3 python3-dev vim curl git wget \
     libcudnn9-cuda-13 \
     libibverbs1 libibverbs-dev rdma-core \
-    libxcb1 earlyoom liburing-dev pkg-config libdw1t64 \
+    libxcb1 earlyoom liburing-dev pkg-config libdw1t64 libvpx9 libdav1d7 \
     && cd /workspace/nccl-pkg && apt install -y --no-install-recommends --allow-downgrades --allow-change-held-packages ./*.deb \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install uv
+    && /tmp/uv pip install uv 'pip>=26.3.1' 'wheel>=0.48.0' 'setuptools>=84.1.0'
 
 # Set final working directory
 WORKDIR $VLLM_BASE_DIR
@@ -797,10 +840,12 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
 # PRE_TRANSFORMERS=1 is retained for manual legacy builds; build-and-copy.sh no longer sets it for --tf5.
 # FastAPI 0.137.0 adds _IncludedRouter entries that currently break
 # prometheus-fastapi-instrumentator route name lookup.
-# quack-kernels 0.6.4 still declares CUTLASS DSL 4.6.2, so this solve
-# deliberately overrides that transitive constraint with the image-wide pin.
+# Keep the runner on the same CUTLASS DSL as the build stages, including
+# when installing prebuilt wheels that declare an older version.
 RUN --mount=type=bind,from=flashinfer_wheels,target=/workspace/flashinfer-wheels \
     --mount=type=bind,from=vllm_wheels,target=/workspace/vllm-wheels \
+    --mount=type=bind,from=opencv-ffmpeg,source=/opt/opencv-ffmpeg,target=/tmp/opencv-ffmpeg \
+    --mount=type=bind,source=docker/update_opencv_ffmpeg.py,target=/tmp/update_opencv_ffmpeg.py \
     --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     PINNED_TORCH=$(python3 -c "import torch; print(torch.__version__)") && \
     PINNED_TORCHVISION=$(python3 -c "import importlib.metadata as m; print(m.version('torchvision'))") && \
@@ -809,12 +854,14 @@ RUN --mount=type=bind,from=flashinfer_wheels,target=/workspace/flashinfer-wheels
     echo "torchvision==${PINNED_TORCHVISION}" >> /tmp/wheel-override.txt && \
     if [ -n "$PINNED_TORCHAUDIO" ]; then echo "torchaudio==${PINNED_TORCHAUDIO}" >> /tmp/wheel-override.txt; fi && \
     echo "nvidia-cutlass-dsl[cu13]==${CUTLASS_DSL_VERSION}" >> /tmp/wheel-override.txt && \
+    echo "setuptools>=84.1.0" >> /tmp/wheel-override.txt && \
     echo "fastapi[standard]>=0.115.0,<0.137.0" >> /tmp/wheel-override.txt && \
     if [ "$PRE_TRANSFORMERS" = "1" ]; then \
         echo "transformers>=5.0.0" >> /tmp/wheel-override.txt; \
     fi && \
     uv pip install /workspace/flashinfer-wheels/*.whl /workspace/vllm-wheels/*.whl \
-        --override /tmp/wheel-override.txt
+        'opencv-python-headless>=5.1.0.95' --override /tmp/wheel-override.txt && \
+    python3 /tmp/update_opencv_ffmpeg.py
 
 # Older source refs and downloaded wheel sets may not include this example.
 RUN --mount=type=bind,from=vllm_wheels,target=/workspace/vllm-wheels \
@@ -826,8 +873,8 @@ RUN --mount=type=bind,from=vllm_wheels,target=/workspace/vllm-wheels \
 # Setup environment for runtime
 ARG TORCH_CUDA_ARCH_LIST="12.1a"
 ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
-ARG FLASHINFER_CUDA_ARCH_LIST="12.1a"
-ENV FLASHINFER_CUDA_ARCH_LIST=${FLASHINFER_CUDA_ARCH_LIST}
+# FlashInfer selects its installed provider from the GPUs visible to the server.
+# The build-stage architecture list also includes GPUs on other runners.
 ENV TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
 ENV TIKTOKEN_ENCODINGS_BASE=$VLLM_BASE_DIR/tiktoken_encodings
 ENV PATH=$VLLM_BASE_DIR:$PATH
@@ -843,6 +890,7 @@ ENV INSTANTTENSOR_IO_DEPTH=16
 # Final extra deps
 # Pin torch and CUTLASS DSL via --override so transitive dependencies cannot
 # trigger an upgrade/downgrade or swap CUDA-built torch for PyPI's CPU wheel.
+# The Python runner has no JVM. Omit Ray's bundled Java worker and its JARs.
 RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     PINNED_TORCH=$(python3 -c "import torch; print(torch.__version__)") && \
     PINNED_TORCHVISION=$(python3 -c "import importlib.metadata as m; print(m.version('torchvision'))") && \
@@ -853,7 +901,8 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
     echo "nvidia-cutlass-dsl[cu13]==${CUTLASS_DSL_VERSION}" >> /tmp/torch-override.txt && \
     echo "fastapi[standard]>=0.115.0,<0.137.0" >> /tmp/torch-override.txt && \
     uv pip install ray[default] fastsafetensors instanttensor \
-        --override /tmp/torch-override.txt
+        --override /tmp/torch-override.txt && \
+    rm -rf /usr/local/lib/python3.12/dist-packages/ray/jars
 
 # B12X is supplied by FlashInfer, including its CuTe cache-integrity fix.
 
@@ -862,8 +911,8 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
 COPY docker/patch_vllm_wsl_cuda_uma.py /tmp/vllm-patches/patch_vllm_wsl_cuda_uma.py
 RUN python3 /tmp/vllm-patches/patch_vllm_wsl_cuda_uma.py --installed
 
-# InstantTensor must share vLLM's available-memory accounting on native UMA
-# and WSL. Apply after all package installs for regular, B12X, and wheel runners.
+# Preserve InstantTensor's native resource budgeting and exclude CUDA-on-WSL
+# from its UMA path. Apply after all installs for regular, B12X, and wheel runners.
 COPY docker/patch_instanttensor_vllm_memory.py /tmp/instanttensor-patches/patch_instanttensor_vllm_memory.py
 RUN python3 /tmp/instanttensor-patches/patch_instanttensor_vllm_memory.py --installed
 
@@ -878,3 +927,12 @@ RUN rm /usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib/libnccl.so.2 && \
     
 # Build metadata (generated by build-and-copy.sh)
 COPY build-metadata.yaml /workspace/build-metadata.yaml
+
+# The metadata includes this build's timestamp. Refresh the runner even when
+# the CUDA image and all wheel layers are cached. Keep the locally built NCCL.
+RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && \
+    apt-mark hold libnccl2 libnccl-dev && \
+    apt-get -o Acquire::Retries=3 -o APT::Get::Always-Include-Phased-Updates=true \
+        --with-new-pkgs --no-install-recommends -y upgrade && \
+    apt-mark unhold libnccl2 libnccl-dev && \
+    apt-get check && rm -rf /var/lib/apt/lists/*
